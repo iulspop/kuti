@@ -1,31 +1,70 @@
-use crate::credentials::Credentials;
-use crate::workspace::Workspace;
-use crate::{Result, random_id};
-use ring::digest::{Context, SHA256};
-use std::ffi::OsString;
-use std::io::Write;
-use std::process::{Command, ExitStatus, Stdio};
+use crate::Result;
+use crate::host::{Backend, Host, HostStatus, HostTarget, Input, RexEndpoint};
+use serde::Deserialize;
+use std::ffi::OsStr;
+use std::process::{Command, Stdio};
 
-const GUEST_SCRIPT: &str = include_str!("../lib/guest.sh");
-const BUNDLE: &[(&str, &str)] = &[
-    ("flake.nix", include_str!("../flake.nix")),
-    ("flake.lock", include_str!("../flake.lock")),
-    ("lib/bootstrap.sh", include_str!("../lib/bootstrap.sh")),
-];
+// OrbStack reports saved settings even when a running machine still uses its old mounts.
+const CHECK_ISOLATION: &str = r#"
+while read -r id parent device root mount options; do
+  if [[ "$root" == / && "$mount" == /mnt/mac && "$options" == *' - virtiofs mac '* ]]; then
+    exit 73
+  fi
+done < /proc/self/mountinfo
+"#;
 
-pub struct OrbStack<'a> {
-    machine: &'a str,
-    workspace: &'a Workspace,
-    version: String,
-    launcher_variables: Vec<&'a str>,
+pub struct OrbStack {
+    machine: String,
 }
 
-impl<'a> OrbStack<'a> {
-    pub fn new(
-        machine: &'a str,
-        workspace: &'a Workspace,
-        launcher_variables: Vec<&'a str>,
-    ) -> Result<Self> {
+#[derive(Deserialize)]
+struct MachineInfo {
+    record: MachineRecord,
+}
+
+#[derive(Deserialize)]
+struct MachineRecord {
+    state: String,
+    config: MachineConfig,
+}
+
+#[derive(Deserialize)]
+struct MachineConfig {
+    isolated: bool,
+}
+
+#[derive(Deserialize)]
+struct ListedMachine {
+    name: String,
+    state: String,
+}
+
+impl OrbStack {
+    pub fn list_hosts() -> Result<Vec<HostStatus>> {
+        let output = Command::new("orbctl")
+            .args(["list", "--format", "json"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| format!("could not invoke orbctl: {err}"))?;
+        if !output.status.success() {
+            crate::process::show_diagnostics(&output);
+            return Err(format!("could not list OrbStack machines ({})", output.status).into());
+        }
+        let machines: Vec<ListedMachine> = serde_json::from_slice(&output.stdout)
+            .map_err(|err| format!("could not read OrbStack machine statuses: {err}"))?;
+        Ok(machines
+            .into_iter()
+            .map(|machine| HostStatus {
+                target: HostTarget {
+                    backend: Backend::OrbStack,
+                    machine: machine.name,
+                },
+                state: machine.state,
+            })
+            .collect())
+    }
+
+    pub fn new(machine: &str) -> Result<Self> {
         if !machine
             .as_bytes()
             .first()
@@ -36,169 +75,90 @@ impl<'a> OrbStack<'a> {
         {
             return Err(format!("invalid OrbStack machine name: {machine}").into());
         }
-        let mut hash = Context::new(&SHA256);
-        for (path, contents) in bundle(workspace) {
-            hash.update(path.as_bytes());
-            hash.update(&[0]);
-            hash.update(contents.as_bytes());
-            hash.update(&[0]);
-        }
-        let digest = hash.finish();
-        let version = digest
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
         Ok(Self {
-            machine,
-            workspace,
-            version,
-            launcher_variables,
+            machine: machine.to_owned(),
+        })
+    }
+}
+
+impl Host for OrbStack {
+    fn prepare(&self) -> Result<()> {
+        let machine = &self.machine;
+        let output = Command::new("orbctl")
+            .args(["info", "--format", "json", machine])
+            .output()
+            .map_err(|err| format!("could not invoke orbctl for {machine}: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "could not inspect {}: {}",
+                self.description(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+            .into());
+        }
+        let info: MachineInfo = serde_json::from_slice(&output.stdout).map_err(|err| {
+            format!(
+                "could not read isolation settings for {}: {err}",
+                self.description()
+            )
+        })?;
+        if !info.record.config.isolated {
+            if info.record.state != "stopped" {
+                return Err(format!(
+                    "{0} is running without isolation. When its work has finished, run `orbctl stop {machine}` and retry Kuti to enable isolation.",
+                    self.description()
+                ).into());
+            }
+            let status = Command::new("orbctl")
+                .args([
+                    "config",
+                    "set",
+                    &format!("machine.{machine}.isolated"),
+                    "true",
+                ])
+                .status()?;
+            if !status.success() {
+                return Err(format!(
+                    "could not enable isolation for {} ({status})",
+                    self.description()
+                )
+                .into());
+            }
+            eprintln!("Enabled isolation for {}", self.description());
+        }
+
+        let args = ["bash", "-ec", CHECK_ISOLATION].map(OsStr::new);
+        let status = self
+            .command(&args, Input::None)?
+            .stdin(Stdio::null())
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(73) => Err(format!(
+                "{0} still has its Mac file sharing mounted. When its work has finished, run `orbctl restart {machine}` to apply isolation, then retry Kuti.",
+                self.description()
+            ).into()),
+            _ => Err(format!("could not verify isolation for {} ({status})", self.description()).into()),
+        }
+    }
+
+    fn command(&self, args: &[&OsStr], _input: Input) -> Result<Command> {
+        let mut command = Command::new("orbctl");
+        command
+            .args(["run", "-m", &self.machine, "-w", "/"])
+            .args(args);
+        Ok(command)
+    }
+
+    fn rex_endpoint(&self) -> Result<RexEndpoint> {
+        let label = format!("{}@orb", self.machine);
+        Ok(RexEndpoint {
+            address: format!("ssh://{label}"),
+            label,
         })
     }
 
-    pub fn install_workspace(&self) -> Result<()> {
-        let mut payload = Vec::new();
-        for (path, contents) in bundle(self.workspace) {
-            write_field(&mut payload, path)?;
-            write_field(&mut payload, contents)?;
-        }
-        payload.push(0);
-        self.send("install", "", "", &payload)
+    fn description(&self) -> String {
+        format!("OrbStack machine {}", self.machine)
     }
-
-    pub fn bootstrap(&self, instance: &str, credentials: &Credentials) -> Result<()> {
-        let status = self.run(
-            "bootstrap",
-            instance,
-            credentials,
-            &["--bootstrap-only".into()],
-        )?;
-        self.check("bootstrap", status)
-    }
-
-    pub fn open(
-        &self,
-        instance: &str,
-        credentials: &Credentials,
-        command: &[OsString],
-    ) -> Result<ExitStatus> {
-        self.run("open", instance, credentials, command)
-    }
-
-    fn run(
-        &self,
-        mode: &str,
-        instance: &str,
-        credentials: &Credentials,
-        args: &[OsString],
-    ) -> Result<ExitStatus> {
-        let exchange = random_id()?;
-        let mut payload = Vec::new();
-        for (name, value) in &credentials.github {
-            write_field(&mut payload, "token")?;
-            write_field(&mut payload, name)?;
-            write_field(&mut payload, value)?;
-        }
-        for (name, value) in &credentials.application {
-            write_field(&mut payload, "env")?;
-            write_field(&mut payload, name)?;
-            write_field(&mut payload, value)?;
-        }
-        if payload.is_empty() {
-            return self
-                .command(mode, instance, &exchange)
-                .args(args)
-                .status()
-                .map_err(|err| self.start_error(err).into());
-        }
-        payload.push(0);
-        self.send("stage", instance, &exchange, &payload)?;
-        drop(payload);
-
-        let outcome = self.command(mode, instance, &exchange).args(args).status();
-        // The guest removes the exchange normally; discard also covers a failed handoff.
-        if outcome.is_err() || outcome.as_ref().is_ok_and(|status| !status.success()) {
-            let _ = self
-                .command("discard", instance, &exchange)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        outcome.map_err(|err| self.start_error(err).into())
-    }
-
-    fn send(&self, mode: &str, instance: &str, exchange: &str, payload: &[u8]) -> Result<()> {
-        let mut child = self
-            .command(mode, instance, exchange)
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|err| self.start_error(err))?;
-        let written = child
-            .stdin
-            .take()
-            .ok_or("could not open OrbStack stdin")?
-            .write_all(payload);
-        self.check(mode, child.wait()?)?;
-        written.map_err(|err| format!("could not send {mode} input to OrbStack: {err}").into())
-    }
-
-    fn command(&self, mode: &str, instance: &str, exchange: &str) -> Command {
-        let mut command = Command::new("orbctl");
-        command.args([
-            "run",
-            "-m",
-            self.machine,
-            "-w",
-            "/",
-            "bash",
-            "-c",
-            GUEST_SCRIPT,
-            "kuti",
-            mode,
-            &self.workspace.name,
-            &self.version,
-            instance,
-            exchange,
-        ]);
-        for variable in &self.launcher_variables {
-            command.env_remove(variable);
-        }
-        command
-    }
-
-    fn check(&self, action: &str, status: ExitStatus) -> Result<()> {
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "{action} on OrbStack machine {} failed ({status})",
-                self.machine
-            )
-            .into())
-        }
-    }
-
-    fn start_error(&self, err: std::io::Error) -> String {
-        format!("could not invoke orbctl for {}: {err}", self.machine)
-    }
-}
-
-fn bundle(workspace: &Workspace) -> impl Iterator<Item = (&str, &str)> {
-    BUNDLE.iter().copied().chain(
-        workspace
-            .files
-            .iter()
-            .map(|(path, contents)| (path.as_str(), contents.as_str())),
-    )
-}
-
-fn write_field(output: &mut Vec<u8>, value: &str) -> Result<()> {
-    if value.as_bytes().contains(&0) {
-        return Err("workspace input contains a NUL byte".into());
-    }
-    output.extend_from_slice(value.as_bytes());
-    output.push(0);
-    Ok(())
 }

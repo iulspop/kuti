@@ -1,10 +1,12 @@
 use crate::Result;
+use crate::host::HostTarget;
 use base64::{Engine, engine::general_purpose};
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use ring::{rand::SystemRandom, signature};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
@@ -13,11 +15,22 @@ pub type Secrets = BTreeMap<String, String>;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub host: Option<HostTarget>,
     pub orb_machine: Option<String>,
+    pub guest_rex: Option<bool>,
+    guest_identity: Option<GuestIdentity>,
     secrets: ProviderConfig,
     development_secrets: BTreeMap<String, String>,
     github_app: Option<GitHubApp>,
     github_tokens: BTreeMap<String, String>,
+    github_write_tokens: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestIdentity {
+    client_id: String,
+    keychain_service: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -28,10 +41,23 @@ enum ProviderConfig {
     Infisical {
         #[serde(default = "infisical_url")]
         url: String,
+        #[serde(default)]
+        auth: InfisicalAuth,
         project_id: String,
         environment: String,
         #[serde(default = "root_path")]
         secret_path: String,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum InfisicalAuth {
+    #[default]
+    UniversalAuth,
+    Cli {
+        profile: String,
+        org: String,
     },
 }
 
@@ -46,6 +72,8 @@ struct GitHubApp {
 pub struct Credentials {
     pub application: Secrets,
     pub github: Secrets,
+    pub guest_identity: Option<String>,
+    pub guest_github: Secrets,
 }
 
 trait SecretsProvider {
@@ -66,6 +94,7 @@ impl SecretsProvider for Environment {
 struct Infisical<'a> {
     client: &'a Client,
     url: &'a str,
+    auth: &'a InfisicalAuth,
     project_id: &'a str,
     environment: &'a str,
     secret_path: &'a str,
@@ -73,11 +102,6 @@ struct Infisical<'a> {
 
 impl SecretsProvider for Infisical<'_> {
     fn resolve(&self, names: &BTreeSet<&str>) -> Result<Secrets> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Login {
-            access_token: String,
-        }
         #[derive(Deserialize)]
         struct ReadSecret {
             secret: Secret,
@@ -93,21 +117,8 @@ impl SecretsProvider for Infisical<'_> {
         if names.is_empty() {
             return Ok(Secrets::new());
         }
-        let base = Url::parse(self.url).map_err(|_| "invalid Infisical URL in Kuti config")?;
-        if base.scheme() != "https"
-            || base.host_str().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-        {
-            return Err("Infisical URL must be an HTTPS URL without user credentials".into());
-        }
-        let client_id = required_env("INFISICAL_CLIENT_ID")?;
-        let client_secret = required_env("INFISICAL_CLIENT_SECRET")?;
-        let auth = self
-            .client
-            .post(base.join("/api/v1/auth/universal-auth/login")?)
-            .json(&json!({ "clientId": client_id, "clientSecret": client_secret }));
-        let login: Login = request(auth, "Infisical login")?;
+        let base = infisical_base(self.url)?;
+        let access_token = self.access_token(&base)?;
 
         let mut values = Secrets::new();
         for &name in names {
@@ -116,15 +127,11 @@ impl SecretsProvider for Infisical<'_> {
                 .map_err(|_| "invalid Infisical URL")?
                 .pop_if_empty()
                 .push(name);
-            let get = self
-                .client
-                .get(url)
-                .bearer_auth(&login.access_token)
-                .query(&[
-                    ("projectId", self.project_id),
-                    ("environment", self.environment),
-                    ("secretPath", self.secret_path),
-                ]);
+            let get = self.client.get(url).bearer_auth(&access_token).query(&[
+                ("projectId", self.project_id),
+                ("environment", self.environment),
+                ("secretPath", self.secret_path),
+            ]);
             let value: ReadSecret = request(get, &format!("read Infisical secret {name}"))?;
             if value.secret.secret_value_hidden {
                 return Err(
@@ -134,6 +141,59 @@ impl SecretsProvider for Infisical<'_> {
             values.insert(name.to_owned(), value.secret.secret_value);
         }
         Ok(values)
+    }
+}
+
+impl Infisical<'_> {
+    fn access_token(&self, base: &Url) -> Result<String> {
+        match self.auth {
+            InfisicalAuth::UniversalAuth => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Login {
+                    access_token: String,
+                }
+
+                let client_id = required_env("INFISICAL_CLIENT_ID")?;
+                let client_secret = required_env("INFISICAL_CLIENT_SECRET")?;
+                let auth = self
+                    .client
+                    .post(base.join("/api/v1/auth/universal-auth/login")?)
+                    .json(&json!({ "clientId": client_id, "clientSecret": client_secret }));
+                let login: Login = request(auth, "Infisical login")?;
+                Ok(login.access_token)
+            }
+            InfisicalAuth::Cli { profile, org } => {
+                let output = Command::new("infisical")
+                    .args([
+                        "user",
+                        "get",
+                        "token",
+                        "--plain",
+                        "--silent",
+                        "--domain",
+                        self.url,
+                        "--profile",
+                        profile,
+                        "--org",
+                        org,
+                    ])
+                    .output()
+                    .map_err(|err| format!("could not run the Infisical CLI: {err}"))?;
+                let stdout = String::from_utf8(output.stdout).unwrap_or_default();
+                let token = stdout.trim();
+                if !output.status.success()
+                    || token.is_empty()
+                    || token.contains(char::is_whitespace)
+                {
+                    return Err(format!(
+                        "could not get an Infisical access token for profile {profile}; check infisical profile list"
+                    )
+                    .into());
+                }
+                Ok(token.to_owned())
+            }
+        }
     }
 }
 
@@ -159,16 +219,24 @@ impl Config {
             "ORBENV",
             "INFISICAL_CLIENT_ID",
             "INFISICAL_CLIENT_SECRET",
+            "INFISICAL_TOKEN",
             "KUTI_GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
         ];
         if matches!(self.secrets, ProviderConfig::Environment) {
             variables.extend(self.development_secrets.values().map(String::as_str));
             variables.extend(self.github_tokens.values().map(String::as_str));
+            variables.extend(self.github_write_tokens.values().map(String::as_str));
             if let Some(app) = &self.github_app {
                 variables.push(&app.private_key);
             }
         }
         variables
+    }
+
+    pub fn default_write(&self) -> bool {
+        self.guest_identity.is_some()
     }
 
     pub fn credentials(
@@ -177,14 +245,36 @@ impl Config {
         launch: bool,
         write: bool,
     ) -> Result<Credentials> {
-        if self.github_app.is_some() && !self.github_tokens.is_empty() {
-            return Err("configure either github_app or github_tokens in Kuti config".into());
-        }
-        if write && self.github_app.is_none() {
+        if self.github_app.is_some()
+            && (!self.github_tokens.is_empty() || !self.github_write_tokens.is_empty())
+        {
             return Err(
-                "--write requires a GitHub App configured with Contents write access".into(),
+                "configure either github_app or the GitHub token maps in Kuti config".into(),
             );
         }
+        if write && self.github_app.is_none() && self.github_write_tokens.is_empty() {
+            return Err(
+                "--write requires github_write_tokens or a write-enabled GitHub App".into(),
+            );
+        }
+        let mut github_refs: BTreeMap<_, _> = self.github_tokens.iter().collect();
+        if write {
+            github_refs.extend(&self.github_write_tokens);
+        }
+        github_refs.retain(|owner, _| repos.contains_key(*owner));
+        if self
+            .github_app
+            .as_ref()
+            .is_some_and(|app| app.installations.is_empty())
+        {
+            return Err("github_app needs at least one GitHub installation".into());
+        }
+        let app = self.github_app.as_ref().filter(|app| {
+            app.installations
+                .keys()
+                .any(|owner| repos.contains_key(owner))
+        });
+
         let mut names = BTreeSet::new();
         if launch {
             for (variable, reference) in &self.development_secrets {
@@ -196,29 +286,55 @@ impl Config {
                 names.insert(reference.as_str());
             }
         }
-        for (owner, reference) in &self.github_tokens {
-            require_owner(repos, owner)?;
+        for reference in github_refs.values() {
             names.insert(reference.as_str());
         }
-        if let Some(app) = &self.github_app {
-            if app.installations.is_empty() {
-                return Err("github_app needs at least one GitHub installation".into());
-            }
-            for owner in app.installations.keys() {
-                require_owner(repos, owner)?;
-            }
+        if let Some(app) = app {
             names.insert(app.private_key.as_str());
         }
-        if let Some(name) = names.iter().find(|name| {
-            name.is_empty()
-                || name.len() > 200
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                || **name == "."
-                || **name == ".."
-        }) {
+        if let Some(name) = names.iter().find(|name| !valid_reference(name)) {
             return Err(format!("invalid secret reference: {name}").into());
+        }
+
+        if launch
+            && write
+            && let Some(identity) = &self.guest_identity
+        {
+            let ProviderConfig::Infisical {
+                url,
+                project_id,
+                environment,
+                secret_path,
+                ..
+            } = &self.secrets
+            else {
+                return Err("guest_identity requires the Infisical secrets provider".into());
+            };
+            if self.github_app.is_some() || self.github_write_tokens.is_empty() {
+                return Err("guest_identity requires github_write_tokens".into());
+            }
+            let base = infisical_base(url)?;
+            let client_secret = identity.client_secret()?;
+            return Ok(Credentials {
+                application: Secrets::new(),
+                github: Secrets::new(),
+                guest_identity: Some(
+                    json!({
+                        "url": base.join("/")?.as_str(),
+                        "projectId": project_id,
+                        "environment": environment,
+                        "secretPath": secret_path,
+                        "clientId": identity.client_id,
+                        "clientSecret": client_secret,
+                        "developmentSecrets": self.development_secrets,
+                    })
+                    .to_string(),
+                ),
+                guest_github: github_refs
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            });
         }
 
         let client = Client::builder()
@@ -230,12 +346,14 @@ impl Config {
             ProviderConfig::Environment => Environment.resolve(&names)?,
             ProviderConfig::Infisical {
                 url,
+                auth,
                 project_id,
                 environment,
                 secret_path,
             } => Infisical {
                 client: &client,
                 url,
+                auth,
                 project_id,
                 environment,
                 secret_path,
@@ -243,7 +361,7 @@ impl Config {
             .resolve(&names)?,
         };
 
-        let application = if launch {
+        let mut application = if launch {
             self.development_secrets
                 .iter()
                 .map(|(key, reference)| Ok((key.clone(), lookup(&secrets, reference)?.to_owned())))
@@ -252,9 +370,13 @@ impl Config {
             Secrets::new()
         };
         let mut github = Secrets::new();
-        if let Some(app) = &self.github_app {
+        if let Some(app) = app {
             let jwt = github_jwt(&app.client_id, lookup(&secrets, &app.private_key)?)?;
-            for (owner, id) in &app.installations {
+            for (owner, id) in app
+                .installations
+                .iter()
+                .filter(|(owner, _)| repos.contains_key(*owner))
+            {
                 let permissions = if write { "write" } else { "read" };
                 let post = client
                     .post(format!(
@@ -276,7 +398,7 @@ impl Config {
                 github.insert(owner.clone(), response.token);
             }
         } else {
-            for (owner, reference) in &self.github_tokens {
+            for (owner, reference) in github_refs {
                 github.insert(owner.clone(), lookup(&secrets, reference)?.to_owned());
             }
             if let Ok(token) = env::var("KUTI_GITHUB_TOKEN") {
@@ -290,19 +412,68 @@ impl Config {
                 return Err(format!("invalid GitHub token for {owner}").into());
             }
         }
+        if launch
+            && github.len() == 1
+            && let Some(token) = github.values().next()
+        {
+            application
+                .entry("GH_TOKEN".to_owned())
+                .or_insert_with(|| token.clone());
+        }
         Ok(Credentials {
             application,
             github,
+            guest_identity: None,
+            guest_github: Secrets::new(),
         })
     }
 }
 
-fn require_owner(repos: &BTreeMap<String, Vec<String>>, owner: &str) -> Result<()> {
-    if repos.contains_key(owner) {
-        Ok(())
-    } else {
-        Err(format!("no repositories in this workspace for GitHub owner {owner}").into())
+impl GuestIdentity {
+    fn client_secret(&self) -> Result<String> {
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                &self.keychain_service,
+                "-a",
+                &self.client_id,
+                "-w",
+            ])
+            .output()
+            .map_err(|err| format!("could not run the macOS Keychain helper: {err}"))?;
+        let stdout = String::from_utf8(output.stdout).unwrap_or_default();
+        let secret = stdout.trim();
+        if !output.status.success() || secret.is_empty() {
+            return Err(format!(
+                "could not read guest identity from Keychain service {}",
+                self.keychain_service
+            )
+            .into());
+        }
+        Ok(secret.to_owned())
     }
+}
+
+fn valid_reference(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !matches!(name, "." | "..")
+}
+
+fn infisical_base(url: &str) -> Result<Url> {
+    let base = Url::parse(url).map_err(|_| "invalid Infisical URL in Kuti config")?;
+    if base.scheme() != "https"
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return Err("Infisical URL must be an HTTPS URL without user credentials".into());
+    }
+    Ok(base)
 }
 
 fn request<T: serde::de::DeserializeOwned>(

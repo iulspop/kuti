@@ -105,6 +105,16 @@ Agents and humans share access to relevant organizational context: ADRs, product
 
 These are candidates, not verified integration commitments. Prefer open-source components and inexpensive hosting; avoid requiring a paid managed platform unless it demonstrably earns its cost.
 
+### Workspace manager alternatives
+
+- **Devsy** provisions Dev Container workspaces on OrbStack, SSH hosts, Kubernetes, and cloud VMs. It can move snapshots through an OCI registry, including uncommitted code. Snapshot creation is limited to local providers such as Docker and Podman and requires a single host bind mount. [Providers](https://devsy.sh/docs/managing-providers/manage-providers) · [Workspace snapshots](https://devsy.sh/docs/developing-in-workspaces/workspace-snapshots)
+- **DevPod** uses Dev Containers and pluggable providers to create workspaces on local Docker, remote hosts, Kubernetes, or cloud VMs. It is a reference for the provider interface and workspace lifecycle. [DevPod overview](https://devpod.sh/docs/what-is-devpod) · [Provider model](https://devpod.sh/docs/managing-providers/what-are-providers)
+- **Coder** manages persistent developer and agent workspaces through a self-hosted control plane and Terraform templates. It is a reference for centrally managed provisioning and lifecycle. [Coder docs](https://coder.com/docs) · [Workspace lifecycle](https://coder.com/docs/workspaces/workspace-lifecycle)
+- **Hopsesh** moves native Claude Code and Codex sessions over SSH and remaps repository paths. Its documented multi-repository handoff leaves uncommitted files and unpushed commits on the source. [Hopsesh handoff](https://github.com/roeehrl/hopsesh#send-a-session-to-another-machine)
+- **Dev Container Specification** gives tools a common `devcontainer.json` format for configuring development images, mounts, services, forwarded ports, and setup commands. It is a reference for portable environment definitions. [Specification](https://containers.dev/overview) · [Configuration reference](https://containers.dev/implementors/json_reference/)
+
+Evaluate workspace managers against the Pixee round trip. Move a workspace with multiple repositories and uncommitted changes from OrbStack to a Sprite, resume the same Claude conversation, and bring the resulting work back.
+
 ## Factory integration
 
 Mastra is a candidate for the factory layer: issue intake, workflow stages, signals, context, harness orchestration, and observability. The project should investigate adapting Mastra Factory before building equivalent infrastructure independently.
