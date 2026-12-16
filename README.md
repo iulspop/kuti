@@ -170,3 +170,5 @@ Run `kuti health --json` to probe local instances, grouped by OrbStack machine. 
 Run `kuti recover Pixee-1 --json` to re-enter a ready workspace through its normal read-only launch path, rerun the workspace's idempotent setup, and probe it again. Setup can start services declared by the workspace. This command never requests a shared machine restart or a repository reconciliation.
 
 JSON commands return an array. Check each row's `healthy`, `problems`, `notes`, and `harness_ready` fields. Human-readable diagnostics exit nonzero for unhealthy instances.
+
+For relay placement, compare `host`, `workspace` and `definition_sha256` on fresh reports. The digest covers the workspace definition, repository manifest and ordered source files that the next open will use. It says nothing about the guest's Git state or unpublished edits. If Kuti cannot load those files, the digest is `null` and the notes include `definition_unavailable`. Leave that workspace out of automatic handoffs. Matching digests still require a healthy idle destination on another host, the correct repository and a verified job checkpoint. Kuti diagnostics do not move any work.

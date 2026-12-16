@@ -3,6 +3,7 @@ use crate::{
     Result,
     host::{Backend, Input},
     state::Instance,
+    workspace::Workspace,
 };
 use serde::Serialize;
 use std::{
@@ -38,10 +39,21 @@ done
 struct Report {
     instance: String,
     host: String,
+    workspace: String,
+    definition_sha256: Option<String>,
     healthy: bool,
     harness_ready: bool,
     problems: Vec<String>,
     notes: Vec<String>,
+}
+
+// The definition is the one a subsequent open will install. Include the repository
+// manifest and all workspace sources. Never emit their contents or a credential.
+fn definition(name: &str) -> Option<String> {
+    let workspace = Workspace::load(name).ok()?;
+    let bytes = serde_json::to_vec(&workspace.files).ok()?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    Some(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn check(cmd: &mut Command, limit: Duration) -> Result<String> {
@@ -149,6 +161,7 @@ pub fn run(mode: &str, args: impl Iterator<Item = OsString>) -> Result<u8> {
     for i in instances {
         hosts.entry(i.host.selector()).or_default().push(i);
     }
+    let mut definitions = std::collections::BTreeMap::new();
     let mut reports = Vec::new();
     for (host, group) in hosts {
         let output = if group.iter().any(|i| i.status_label() == "ready") {
@@ -167,7 +180,17 @@ pub fn run(mode: &str, args: impl Iterator<Item = OsString>) -> Result<u8> {
                 errors.retain(|e| e != "git_identity_unset");
                 notes.push("git_identity_unset".into());
             }
+            let workspace = i.workspace_name().to_owned();
+            let definition_sha256 = definitions
+                .entry(workspace.clone())
+                .or_insert_with(|| definition(&workspace))
+                .clone();
+            if definition_sha256.is_none() {
+                notes.push("definition_unavailable".into());
+            }
             reports.push(Report {
+                workspace,
+                definition_sha256,
                 notes,
                 harness_ready: crate::harness::cached_ready(&i)?,
                 instance: i.id,

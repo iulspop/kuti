@@ -974,6 +974,21 @@ fn diagnostics_leave_stopped_and_unisolated_hosts_alone() {
     let fleet = parse(&["health", "--json"]);
     assert_eq!(fleet[0]["instance"], "sample-app-1");
     assert_eq!(fleet[0]["problems"][0], "host_stopped");
+    assert_eq!(fleet[0]["workspace"], "sample-app");
+    let signature = fleet[0]["definition_sha256"].as_str().unwrap();
+    assert_eq!(signature.len(), 64);
+    assert_eq!(
+        parse(&["health", "--json"])[0]["definition_sha256"],
+        signature
+    );
+    fs::write(fixture.root.join("workspaces/sample-app-source-init"), "v2").unwrap();
+    let changed = parse(&["health", "--json"]);
+    assert_ne!(changed[0]["definition_sha256"], signature);
+    assert!(!changed.to_string().contains("fixture-writer"));
+    fs::remove_file(fixture.root.join("workspaces/sample-app.nix")).unwrap();
+    let missing = parse(&["health", "--json"]);
+    assert!(missing[0]["definition_sha256"].is_null());
+    assert_eq!(missing[0]["notes"][0], "definition_unavailable");
     assert!(stopped.exists());
     fs::remove_file(stopped).unwrap();
     let unisolated = fixture.guest().join("orb-unisolated");
