@@ -961,3 +961,31 @@ fn workspace_names_and_instance_ids_are_case_sensitive() {
             .any(|line| line.starts_with("sample-app-1"))
     );
 }
+
+#[test]
+fn diagnostics_leave_stopped_and_unisolated_hosts_alone() {
+    let fixture = Fixture::new();
+    success(&fixture.run(&["create", "sample-app"], false));
+    let stopped = fixture.guest().join("orb-stopped");
+    fs::write(&stopped, "").unwrap();
+    let parse = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(success(&fixture.run(args, false))).unwrap()
+    };
+    let fleet = parse(&["health", "--json"]);
+    assert_eq!(fleet[0]["instance"], "sample-app-1");
+    assert_eq!(fleet[0]["problems"][0], "host_stopped");
+    assert!(stopped.exists());
+    fs::remove_file(stopped).unwrap();
+    let unisolated = fixture.guest().join("orb-unisolated");
+    fs::write(&unisolated, "").unwrap();
+    let report = parse(&["doctor", "sample-app-1", "--json"]);
+    assert_eq!(report[0]["problems"][0], "isolation");
+    assert!(unisolated.exists());
+    assert!(
+        !fixture
+            .run(&["recover", "sample-app-1"], false)
+            .status
+            .success()
+    );
+    assert!(!fixture.run(&["recover"], false).status.success());
+}

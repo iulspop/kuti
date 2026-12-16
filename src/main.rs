@@ -1,6 +1,7 @@
 mod credentials;
 mod guest;
 mod harness;
+mod health;
 mod host;
 mod orbstack;
 mod process;
@@ -31,6 +32,9 @@ Usage:
   kuti create <workspace> [--count <N>] [--host <sprite | backend:name> | --machine <name>]
   kuti list
   kuti hosts
+  kuti health [<instance-id>] [--json]
+  kuti doctor <instance-id> [--json]
+  kuti recover <instance-id> [--json]
   kuti harness status [<instance-id>] [--check | --verify] [--json]
   kuti cleanup
   kuti delete <instance-id>
@@ -73,6 +77,7 @@ fn run() -> Result<u8> {
         None if verb.is_none() => print!("{HELP}"),
         Some("help" | "--help" | "-h") => print!("{HELP}"),
         Some("--version" | "-V") => println!("kuti {}", env!("CARGO_PKG_VERSION")),
+        Some(mode @ ("health" | "doctor" | "recover")) => return health::run(mode, args),
         Some("create") => {
             let workspace = argument(&mut args, "workspace name")?;
             let mut count = 1;

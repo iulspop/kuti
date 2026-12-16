@@ -109,6 +109,10 @@ impl<'a> Report<'a> {
     }
 }
 
+pub fn cached_ready(instance: &Instance) -> Result<bool> {
+    Ok(Report::from_instance(instance, current_epoch()?).ready)
+}
+
 pub fn run(store: &Store, mut args: impl Iterator<Item = OsString>) -> Result<u8> {
     if args.next().as_deref().and_then(std::ffi::OsStr::to_str) != Some("status") {
         return Err(USAGE.into());

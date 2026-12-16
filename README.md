@@ -162,3 +162,11 @@ Kuti delivers workspace credentials through the guest's runtime directory, using
 ## Rex
 
 Kuti starts an interactive workspace shell hosted by the guest's Rex server. Instances of the same workspace on the same machine share a session named after the workspace, with one tab per instance. Opening an instance again selects its existing tab. Close the tab before reopening it with different GitHub access. Kuti registers the OrbStack SSH host in Rex and asks the Mac app to show the session. Enable **Remote Control** under **Rex Settings → General → Client Info** to let Kuti connect and select the tab automatically. Set `guest_rex` to `false` to open the shell in the calling terminal. `kuti open <instance-id> -- <command>` runs in the calling terminal and returns the command's exit status.
+
+## Health checks and workspace recovery
+
+Run `kuti health --json` to probe local instances, grouped by OrbStack machine. Stopped machines stay stopped. The probe has a 5-second limit for machine inspection and 12 seconds for guest commands per host. It checks isolation, workspace access, disk, Nix and, when available, DNS and Docker. Only the explicitly selected instance is probed by `kuti doctor Pixee-1 --json`. A probe of a named Sprite can wake it. Doctor also checks Git heads and reports a missing default committer identity as an advisory when Git is available. The login field uses the last harness observation. Run `kuti harness status Pixee-1 --check` for a live authentication check.
+
+Run `kuti recover Pixee-1 --json` to re-enter a ready workspace through its normal read-only launch path, rerun the workspace's idempotent setup, and probe it again. Setup can start services declared by the workspace. This command never requests a shared machine restart or a repository reconciliation.
+
+JSON commands return an array. Check each row's `healthy`, `problems`, `notes`, and `harness_ready` fields. Human-readable diagnostics exit nonzero for unhealthy instances.
